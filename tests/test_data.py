@@ -21,6 +21,7 @@ from src.data.preprocess import (
     normalize_spans,
     split_train_val_test,
 )
+from src.data.schemas import AnnotatedSpan, RAGTruthRecord
 
 
 def test_load_default_data_config() -> None:
@@ -65,9 +66,9 @@ def test_normalize_spans_and_unknown_label() -> None:
             {"text": "wrong fact", "start": 0, "end": 10, "label_type": "Evident Conflict"},
         ]
     )
-    assert [s["start"] for s in spans] == [0, 12]
-    assert spans[0]["error_type"] == "evident_conflict"
-    assert spans[1]["error_type"] == "subtle_baseless"
+    assert [s.start for s in spans] == [0, 12]
+    assert spans[0].error_type == "evident_conflict"
+    assert spans[1].error_type == "subtle_baseless"
 
     with pytest.raises(ValueError, match="Unknown RAGTruth label_type"):
         normalize_spans([{"text": "x", "start": 0, "end": 1, "label_type": "Invalid"}])
@@ -127,7 +128,6 @@ def _make_synthetic_dataset() -> tuple[list[dict[str, Any]], list[dict[str, Any]
                 }
             )
 
-    # Add one truncated row that should be filtered out
     responses.append(
         {
             "id": "9999",
@@ -158,31 +158,62 @@ def test_build_and_leakage_free_split() -> None:
 
 
 def test_assert_no_source_leakage_raises_on_overlap() -> None:
-    rec = {"source_id": "shared_1"}
+    rec = RAGTruthRecord(
+        id="1",
+        source_id="shared_1",
+        task_type="QA",
+        source_dataset="synthetic",
+        model="model-a",
+        original_split="train",
+        context="Paris is the capital of France.",
+        question="What is the capital of France?",
+        answer="Paris.",
+        is_hallucinated=False,
+        spans=[],
+    )
     with pytest.raises(ValueError, match="Detected source_id leakage"):
         assert_no_source_leakage([rec], [rec], [])
 
 
 def test_eda_annotation_audit_and_lengths() -> None:
-    assert has_overlapping_spans([{"start": 0, "end": 5}, {"start": 4, "end": 8}])
-    assert not has_overlapping_spans([{"start": 0, "end": 5}, {"start": 5, "end": 8}])
+    s1 = AnnotatedSpan(text="hello", error_type="evident_conflict", start=0, end=5)
+    s2 = AnnotatedSpan(text="lo wo", error_type="subtle_conflict", start=4, end=9)
+    s3 = AnnotatedSpan(text="world", error_type="subtle_conflict", start=5, end=10)
+    assert has_overlapping_spans([s1, s2])
+    assert not has_overlapping_spans([s1, s3])
 
     records = [
-        {
-            "answer": "Paris is the capital of Germany.",
-            "is_hallucinated": True,
-            "spans": [
-                {"text": "Germany", "start": 24, "end": 31, "error_type": "evident_conflict"},
-                {"text": "of Germany", "start": 21, "end": 31, "error_type": "subtle_conflict"},
+        RAGTruthRecord(
+            id="1",
+            source_id="s1",
+            task_type="QA",
+            source_dataset="synthetic",
+            model="m1",
+            original_split="train",
+            context="Paris is in France.",
+            question="Where is Paris?",
+            answer="Paris is the capital of Germany.",
+            is_hallucinated=True,
+            spans=[
+                AnnotatedSpan(text="of Germany", start=21, end=31, error_type="subtle_conflict"),
+                AnnotatedSpan(text="Germany", start=24, end=31, error_type="evident_conflict"),
             ],
-        },
-        {
-            "answer": "Clean answer.",
-            "is_hallucinated": True,
-            "spans": [
-                {"text": "not present", "start": 0, "end": 5, "error_type": "evident_baseless"}
+        ),
+        RAGTruthRecord(
+            id="2",
+            source_id="s2",
+            task_type="QA",
+            source_dataset="synthetic",
+            model="m1",
+            original_split="train",
+            context="Clean context.",
+            question="Question?",
+            answer="Clean answer.",
+            is_hallucinated=True,
+            spans=[
+                AnnotatedSpan(text="not present", start=0, end=5, error_type="evident_baseless")
             ],
-        },
+        ),
     ]
 
     audit = audit_annotations(records)

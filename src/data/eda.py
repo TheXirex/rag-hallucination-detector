@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -13,22 +14,21 @@ from tokenizers import Tokenizer
 
 from src.data.config import DEFAULT_DATA_CONFIG_PATH, DataPipelineConfig, load_data_config
 from src.data.download import resolve_path
-from src.data.preprocess import assert_no_source_leakage, read_jsonl, summarize_split
+from src.data.preprocess import assert_no_source_leakage, load_records_jsonl, summarize_split
+from src.data.schemas import AnnotatedSpan, RAGTruthRecord
+from src.prompts import PromptManager
 
 
-def has_overlapping_spans(spans: list[dict[str, Any]]) -> bool:
+def has_overlapping_spans(spans: Sequence[AnnotatedSpan]) -> bool:
     """Return True if any two spans have overlapping [start, end) character intervals."""
     if len(spans) < 2:
         return False
-    ordered = sorted(spans, key=lambda s: (int(s["start"]), int(s["end"])))
-    for prev, curr in zip(ordered, ordered[1:], strict=False):
-        if int(curr["start"]) < int(prev["end"]):
-            return True
-    return False
+    ordered = sorted(spans, key=lambda s: (s.start, s.end))
+    return any(curr.start < prev.end for prev, curr in zip(ordered, ordered[1:], strict=False))
 
 
-def audit_annotations(records: list[dict[str, Any]]) -> dict[str, int]:
-    """Audit span annotation quality across a list of processed records."""
+def audit_annotations(records: Sequence[RAGTruthRecord]) -> dict[str, int]:
+    """Audit span annotation quality across a sequence of validated records."""
     overlapping_records = 0
     empty_span_texts = 0
     offset_mismatches = 0
@@ -37,28 +37,20 @@ def audit_annotations(records: list[dict[str, Any]]) -> dict[str, int]:
     total_spans = 0
 
     for record in records:
-        spans = record.get("spans", [])
-        answer = str(record.get("answer", ""))
-        is_hallucinated = bool(record.get("is_hallucinated", False))
-
-        if is_hallucinated != (len(spans) > 0):
+        if record.is_hallucinated != (len(record.spans) > 0):
             label_inconsistencies += 1
 
-        if has_overlapping_spans(spans):
+        if has_overlapping_spans(record.spans):
             overlapping_records += 1
 
-        for span in spans:
+        for span in record.spans:
             total_spans += 1
-            text = str(span.get("text", ""))
-            start = int(span.get("start", -1))
-            end = int(span.get("end", -1))
-
-            if not text.strip():
+            if not span.text.strip():
                 empty_span_texts += 1
 
-            if start < 0 or end > len(answer) or answer[start:end] != text:
+            if span.end > len(record.answer) or record.answer[span.start : span.end] != span.text:
                 offset_mismatches += 1
-                if text not in answer:
+                if span.text not in record.answer:
                     substring_mismatches += 1
 
     return {
@@ -71,21 +63,10 @@ def audit_annotations(records: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
-def compute_error_type_counts(records: list[dict[str, Any]]) -> dict[str, int]:
+def compute_error_type_counts(records: Sequence[RAGTruthRecord]) -> dict[str, int]:
     """Count occurrences of each normalized hallucination error type."""
-    counts = Counter(
-        str(span["error_type"]) for record in records for span in record.get("spans", [])
-    )
+    counts = Counter(span.error_type for record in records for span in record.spans)
     return dict(sorted(counts.items()))
-
-
-def format_sample_text(record: dict[str, Any]) -> str:
-    """Combine context, question, and answer for token length estimation."""
-    return (
-        f"<context>{record['context']}</context>\n"
-        f"<question>{record['question']}</question>\n"
-        f"<answer>{record['answer']}</answer>"
-    )
 
 
 def summarize_lengths(lengths: list[int], threshold: int) -> dict[str, Any]:
@@ -123,20 +104,26 @@ def summarize_lengths(lengths: list[int], threshold: int) -> dict[str, Any]:
 
 
 def compute_token_length_stats(
-    records: list[dict[str, Any]],
+    records: Sequence[RAGTruthRecord],
     tokenizer_models: list[str],
     threshold: int,
+    prompt_manager: PromptManager | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Measure token length distributions using Hugging Face fast tokenizers."""
-    texts = [format_sample_text(r) for r in records]
+    """Measure full SFT prompt + target JSON token distributions with fast tokenizers."""
+    manager = prompt_manager or PromptManager()
+    system_prompt = manager.render_system()
+    texts = [manager.render_sft_sequence_text(r) for r in records]
     results: dict[str, dict[str, Any]] = {}
 
     for model_id in tokenizer_models:
         raw_tokenizer = Tokenizer.from_pretrained(model_id)
         tokenizer = raw_tokenizer.compile() if hasattr(raw_tokenizer, "compile") else raw_tokenizer
+        sys_tokens = len(tokenizer.encode(system_prompt).ids)
         encodings = tokenizer.encode_batch(texts)
         lengths = [len(enc.ids) for enc in encodings]
-        results[model_id] = summarize_lengths(lengths, threshold=threshold)
+        stats = summarize_lengths(lengths, threshold=threshold)
+        stats["system_prompt_tokens"] = sys_tokens
+        results[model_id] = stats
 
     return results
 
@@ -223,16 +210,20 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     if report["token_lengths"]:
         lines.extend(
             [
-                "## Token Length Distribution (Context + Question + Answer)",
+                "## Token Length Distribution (System Prompt + XML User Prompt + Target JSON)",
                 "",
-                "| Tokenizer | Min | Mean | p50 | p90 | p95 | p99 | Max | > Threshold |",
-                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                (
+                    "| Tokenizer | Sys Prompt | Min | Mean | p50 | p90 | p95 | p99 | Max | "
+                    "> Threshold |"
+                ),
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for model_id, stats in report["token_lengths"].items():
             lines.append(
-                f"| `{model_id}` | {stats['min']} | {stats['mean']} | {stats['p50']} | "
-                f"{stats['p90']} | {stats['p95']} | {stats['p99']} | {stats['max']} | "
+                f"| `{model_id}` | {stats['system_prompt_tokens']} | {stats['min']} | "
+                f"{stats['mean']} | {stats['p50']} | {stats['p90']} | {stats['p95']} | "
+                f"{stats['p99']} | {stats['max']} | "
                 f"{stats['over_threshold_count']} ({stats['over_threshold_pct']}%) |"
             )
         lines.append("")
@@ -243,9 +234,9 @@ def render_markdown_report(report: dict[str, Any]) -> str:
 def run_eda(cfg: DataPipelineConfig, skip_tokenizers: bool = False) -> dict[str, Any]:
     """Run EDA on processed RAGTruth splits and write JSON and Markdown reports."""
     processed_dir = resolve_path(cfg.paths.processed_dir)
-    train_records = read_jsonl(processed_dir / "train.jsonl")
-    val_records = read_jsonl(processed_dir / "val.jsonl")
-    test_records = read_jsonl(processed_dir / "test.jsonl")
+    train_records = load_records_jsonl(processed_dir / "train.jsonl")
+    val_records = load_records_jsonl(processed_dir / "val.jsonl")
+    test_records = load_records_jsonl(processed_dir / "test.jsonl")
 
     assert_no_source_leakage(train_records, val_records, test_records)
     all_records = train_records + val_records + test_records
@@ -255,15 +246,18 @@ def run_eda(cfg: DataPipelineConfig, skip_tokenizers: bool = False) -> dict[str,
     if summary_path.exists():
         build_stats = json.loads(summary_path.read_text(encoding="utf-8")).get("build_stats")
 
+    prompt_manager = PromptManager()
     token_lengths: dict[str, dict[str, Any]] = {}
     if not skip_tokenizers and cfg.eda.tokenizer_models:
         token_lengths = compute_token_length_stats(
             records=all_records,
             tokenizer_models=cfg.eda.tokenizer_models,
             threshold=cfg.eda.max_token_threshold,
+            prompt_manager=prompt_manager,
         )
 
     report: dict[str, Any] = {
+        "prompt_metadata": prompt_manager.metadata(),
         "build_stats": build_stats,
         "source_leakage_detected": False,
         "overall": summarize_split(all_records),

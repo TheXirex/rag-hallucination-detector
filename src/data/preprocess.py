@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +13,9 @@ from sklearn.model_selection import StratifiedGroupKFold
 
 from src.data.config import DEFAULT_DATA_CONFIG_PATH, DataPipelineConfig, load_data_config
 from src.data.download import resolve_path
+from src.data.schemas import AnnotatedSpan, RAGTruthRecord, SpanErrorType
 
-LABEL_TYPE_MAP: dict[str, str] = {
+LABEL_TYPE_MAP: dict[str, SpanErrorType] = {
     "Evident Conflict": "evident_conflict",
     "Subtle Conflict": "subtle_conflict",
     "Evident Baseless Info": "evident_baseless",
@@ -25,17 +27,23 @@ DATA2TXT_QUESTION = "Write an accurate overview based only on the provided struc
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    """Read a UTF-8 JSONL file into a list of dictionaries."""
+    """Read a UTF-8 JSONL file into a list of raw dictionaries."""
     with path.open("r", encoding="utf-8") as handle:
         return [json.loads(line) for line in handle if line.strip()]
 
 
-def write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
-    """Write a list of dictionaries to a UTF-8 JSONL file."""
+def load_records_jsonl(path: Path) -> list[RAGTruthRecord]:
+    """Load and validate processed RAGTruth records from a UTF-8 JSONL file."""
+    with path.open("r", encoding="utf-8") as handle:
+        return [RAGTruthRecord.model_validate_json(line) for line in handle if line.strip()]
+
+
+def write_records_jsonl(path: Path, records: Sequence[RAGTruthRecord]) -> None:
+    """Serialize validated RAGTruth records to a UTF-8 JSONL file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
         for record in records:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            handle.write(json.dumps(record.model_dump(), ensure_ascii=False) + "\n")
 
 
 def extract_context_and_question(source_record: dict[str, Any]) -> tuple[str, str]:
@@ -68,23 +76,23 @@ def extract_context_and_question(source_record: dict[str, Any]) -> tuple[str, st
     raise ValueError(msg)
 
 
-def normalize_spans(raw_labels: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def normalize_spans(raw_labels: list[dict[str, Any]]) -> list[AnnotatedSpan]:
     """Normalize raw RAGTruth span annotations and sort them in reading order."""
-    spans: list[dict[str, Any]] = []
+    spans: list[AnnotatedSpan] = []
     for label in raw_labels:
         raw_type = label["label_type"]
         if raw_type not in LABEL_TYPE_MAP:
             msg = f"Unknown RAGTruth label_type: {raw_type}"
             raise ValueError(msg)
         spans.append(
-            {
-                "text": str(label["text"]),
-                "error_type": LABEL_TYPE_MAP[raw_type],
-                "start": int(label["start"]),
-                "end": int(label["end"]),
-            }
+            AnnotatedSpan(
+                text=str(label["text"]),
+                error_type=LABEL_TYPE_MAP[raw_type],
+                start=int(label["start"]),
+                end=int(label["end"]),
+            )
         )
-    spans.sort(key=lambda s: (s["start"], s["end"], s["error_type"], s["text"]))
+    spans.sort(key=lambda s: (s.start, s.end, s.error_type, s.text))
     return spans
 
 
@@ -92,12 +100,12 @@ def build_records(
     responses: list[dict[str, Any]],
     source_records: list[dict[str, Any]],
     filter_quality: str | None = "good",
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Join response and source records, apply quality filtering, and normalize fields."""
+) -> tuple[list[RAGTruthRecord], dict[str, Any]]:
+    """Join response and source records, apply quality filtering, and validate schemas."""
     source_map = {str(item["source_id"]): item for item in source_records}
     quality_counts = Counter(str(item.get("quality", "unknown")) for item in responses)
 
-    records: list[dict[str, Any]] = []
+    records: list[RAGTruthRecord] = []
     dropped_quality = 0
 
     for resp in responses:
@@ -115,19 +123,19 @@ def build_records(
         spans = normalize_spans(resp.get("labels", []))
 
         records.append(
-            {
-                "id": str(resp["id"]),
-                "source_id": source_id,
-                "task_type": str(source_rec["task_type"]),
-                "source_dataset": str(source_rec.get("source", "")),
-                "model": str(resp.get("model", "")),
-                "original_split": str(resp["split"]),
-                "context": context,
-                "question": question,
-                "answer": str(resp["response"]),
-                "is_hallucinated": len(spans) > 0,
-                "spans": spans,
-            }
+            RAGTruthRecord(
+                id=str(resp["id"]),
+                source_id=source_id,
+                task_type=source_rec["task_type"],
+                source_dataset=str(source_rec.get("source", "")),
+                model=str(resp.get("model", "")),
+                original_split=resp["split"],
+                context=context,
+                question=question,
+                answer=str(resp["response"]),
+                is_hallucinated=len(spans) > 0,
+                spans=spans,
+            )
         )
 
     stats = {
@@ -142,14 +150,14 @@ def build_records(
 
 
 def assert_no_source_leakage(
-    train: list[dict[str, Any]],
-    val: list[dict[str, Any]],
-    test: list[dict[str, Any]],
+    train: Sequence[RAGTruthRecord],
+    val: Sequence[RAGTruthRecord],
+    test: Sequence[RAGTruthRecord],
 ) -> None:
     """Verify that source_id sets are strictly disjoint across train, val, and test."""
-    train_ids = {r["source_id"] for r in train}
-    val_ids = {r["source_id"] for r in val}
-    test_ids = {r["source_id"] for r in test}
+    train_ids = {r.source_id for r in train}
+    val_ids = {r.source_id for r in val}
+    test_ids = {r.source_id for r in test}
 
     overlaps = {
         "train_val": len(train_ids & val_ids),
@@ -162,13 +170,13 @@ def assert_no_source_leakage(
 
 
 def split_train_val_test(
-    records: list[dict[str, Any]],
+    records: Sequence[RAGTruthRecord],
     val_ratio: float = 0.1,
     random_seed: int = 42,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[RAGTruthRecord], list[RAGTruthRecord], list[RAGTruthRecord]]:
     """Preserve official test split and group-stratify official train into train/val."""
-    train_pool = [r for r in records if r["original_split"] == "train"]
-    test_records = [r for r in records if r["original_split"] == "test"]
+    train_pool = [r for r in records if r.original_split == "train"]
+    test_records = [r for r in records if r.original_split == "test"]
 
     if not train_pool:
         msg = "No records found with original_split == 'train'"
@@ -178,8 +186,8 @@ def split_train_val_test(
         raise ValueError(msg)
 
     n_splits = max(2, round(1.0 / val_ratio))
-    groups = [r["source_id"] for r in train_pool]
-    strata = [f"{r['task_type']}_{int(r['is_hallucinated'])}" for r in train_pool]
+    groups = [r.source_id for r in train_pool]
+    strata = [f"{r.task_type}_{int(r.is_hallucinated)}" for r in train_pool]
 
     splitter = StratifiedGroupKFold(
         n_splits=n_splits,
@@ -195,14 +203,14 @@ def split_train_val_test(
     return train_records, val_records, test_records
 
 
-def summarize_split(records: list[dict[str, Any]]) -> dict[str, Any]:
+def summarize_split(records: Sequence[RAGTruthRecord]) -> dict[str, Any]:
     """Compute concise counts and class balance for a dataset split."""
     total = len(records)
-    hallucinated = sum(1 for r in records if r["is_hallucinated"])
+    hallucinated = sum(1 for r in records if r.is_hallucinated)
     by_task: dict[str, dict[str, Any]] = {}
-    for task in sorted({r["task_type"] for r in records}):
-        task_rows = [r for r in records if r["task_type"] == task]
-        task_hal = sum(1 for r in task_rows if r["is_hallucinated"])
+    for task in sorted({r.task_type for r in records}):
+        task_rows = [r for r in records if r.task_type == task]
+        task_hal = sum(1 for r in task_rows if r.is_hallucinated)
         by_task[task] = {
             "count": len(task_rows),
             "hallucinated": task_hal,
@@ -211,7 +219,7 @@ def summarize_split(records: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "count": total,
-        "unique_sources": len({r["source_id"] for r in records}),
+        "unique_sources": len({r.source_id for r in records}),
         "hallucinated": hallucinated,
         "clean": total - hallucinated,
         "hallucination_rate": round(hallucinated / total, 4) if total else 0.0,
@@ -238,9 +246,9 @@ def preprocess_ragtruth(cfg: DataPipelineConfig) -> dict[str, Any]:
         random_seed=cfg.preprocessing.random_seed,
     )
 
-    write_jsonl(processed_dir / "train.jsonl", train_records)
-    write_jsonl(processed_dir / "val.jsonl", val_records)
-    write_jsonl(processed_dir / "test.jsonl", test_records)
+    write_records_jsonl(processed_dir / "train.jsonl", train_records)
+    write_records_jsonl(processed_dir / "val.jsonl", val_records)
+    write_records_jsonl(processed_dir / "test.jsonl", test_records)
 
     summary = {
         "build_stats": build_stats,

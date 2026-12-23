@@ -2,12 +2,13 @@
 
 Low-latency, high-precision RAG hallucination detection pipeline with structured JSON outputs.
 
-Given a `(Context, Question, Answer)` tuple, the detector classifies whether the answer contains hallucinations, identifies granular error categories, and localizes unsupported or contradicted spans.
+Given a `(Context, Question, Answer)` tuple, the detector classifies whether the answer contains hallucinations, identifies granular error categories (`evident_conflict`, `subtle_conflict`, `evident_baseless`, `subtle_baseless`), and localizes unsupported or contradicted spans.
 
 ## Tech Stack
 
 - **Environment & Packaging:** `uv`, Python 3.11+
-- **Configuration & Validation:** `pydantic`, `pydantic-settings`, `pyyaml`
+- **Schemas & Configuration:** `pydantic` (v2), `pydantic-settings`, `pyyaml`
+- **Prompt Templating:** `jinja2` (`StrictUndefined`, SHA-256 prompt fingerprinting)
 - **Data & Tokenization:** `datasets`, `scikit-learn`, `tokenizers`
 - **Experiment Tracking:** `mlflow`
 - **Quality & Testing:** `ruff`, `pytest`
@@ -17,17 +18,24 @@ Given a `(Context, Question, Answer)` tuple, the detector classifies whether the
 ```text
 rag-hallucination-detector/
 ├── configs/
-│   └── data.yaml                # RAGTruth download, split, and EDA parameters
+│   └── data.yaml                 # RAGTruth download, split, and EDA parameters
 ├── src/
-│   ├── config.py                # Shared runtime settings and YAML config loader
-│   └── data/
-│       ├── config.py            # Data pipeline Pydantic config schema
-│       ├── download.py          # Download raw RAGTruth JSONL files
-│       ├── preprocess.py        # Clean, normalize, and group-stratified split
-│       └── eda.py               # Class balance, span audit, and token length CLI
+│   ├── config.py                 # Shared runtime settings and YAML config loader
+│   ├── data/
+│   │   ├── config.py             # Data pipeline Pydantic config schema
+│   │   ├── download.py           # Download raw RAGTruth JSONL files
+│   │   ├── eda.py                # Class balance, span audit, and SFT token length CLI
+│   │   ├── preprocess.py         # Clean, validate, and group-stratified split
+│   │   └── schemas.py            # Strict Pydantic schemas for records and outputs
+│   └── prompts/
+│       ├── manager.py            # Jinja2 PromptManager with fingerprinting & filters
+│       └── templates/
+│           ├── system.j2         # System instructions (<150 tokens)
+│           └── user.j2           # Sanitized XML-delimited user input template
 ├── tests/
-│   ├── test_config.py           # Shared configuration utility tests
-│   └── test_data.py             # Data pipeline, splitting, and EDA tests
+│   ├── test_config.py            # Shared configuration utility tests
+│   ├── test_data.py              # Data pipeline, splitting, and EDA tests
+│   └── test_schemas_prompts.py   # Output schema invariants and PromptManager tests
 ├── Makefile
 ├── pyproject.toml
 └── .env.example
