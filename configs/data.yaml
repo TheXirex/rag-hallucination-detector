@@ -1,0 +1,21 @@
+# RAGTruth data acquisition, preprocessing, and EDA configuration.
+
+source:
+  response_url: https://raw.githubusercontent.com/ParticleMedia/RAGTruth/main/dataset/response.jsonl
+  source_info_url: https://raw.githubusercontent.com/ParticleMedia/RAGTruth/main/dataset/source_info.jsonl
+  timeout_seconds: 120
+
+paths:
+  raw_dir: data/raw/ragtruth
+  processed_dir: data/processed/ragtruth
+
+preprocessing:
+  filter_quality: good
+  val_ratio: 0.1
+  random_seed: 42
+
+eda:
+  max_token_threshold: 4096
+  tokenizer_models:
+    - Qwen/Qwen2.5-3B-Instruct
+    - Qwen/Qwen3-4B
